@@ -372,6 +372,70 @@ class PreviewManager:
             self._cache.put(merged_key, out.copy(), dims, dict(meta))
         return out, dims, meta
 
+    def load_pixelshift_preview(
+        self,
+        primary_path: str,
+        burst_paths: Any,
+        mode: str,
+        green_paths: Any = (),
+        blue_paths: Any = (),
+        color_space: str | None = None,
+        full_resolution: bool = False,
+        file_hash: str | None = None,
+    ) -> Tuple[ImageBuffer, Dimensions, dict]:
+        """Combine a pixel-shift burst into one linear preview (register + drizzle
+        real CFA samples — see negpy.features.pixelshift.logic). Expensive, so the
+        combined result is cached by burst identity (every frame's mtime/size) and
+        only recomputed when a frame actually changes."""
+        from negpy.features.pixelshift.logic import combine_tricolor_stack, combine_white_stack
+
+        burst_paths = list(burst_paths)
+        green_paths = list(green_paths)
+        blue_paths = list(blue_paths)
+        all_paths = [primary_path] + burst_paths + green_paths + blue_paths
+        revision = "|".join(_file_revision(p) for p in all_paths)
+
+        cache_key = None
+        if file_hash and color_space is not None:
+            cache_key = PreviewCacheKey(
+                file_hash=f"ps|{mode}|{file_hash}|{revision}",
+                use_camera_wb=False,
+                workspace_color_space=color_space,
+                full_resolution=full_resolution,
+            )
+            hit = self._cache.get(cache_key)
+            if hit is not None:
+                return hit  # cache hit — caller must not mutate this buffer
+
+        ctx_mgr, metadata = loader_factory.get_loader(primary_path)
+        with ctx_mgr:
+            pass
+        if color_space is None:
+            color_space = metadata.get("color_space", "Adobe RGB")
+
+        if mode == "rgb":
+            rgb, _ = combine_tricolor_stack([primary_path] + burst_paths, green_paths, blue_paths)
+        else:
+            rgb, _ = combine_white_stack([primary_path] + burst_paths)
+
+        orientation = metadata.get("orientation", 1)
+        full_linear = apply_exif_orientation(uint16_to_float32(np.ascontiguousarray(rgb)), orientation)
+        h_p, w_p = full_linear.shape[:2]
+        max_res = APP_CONFIG.preview_render_size
+        if max(h_p, w_p) > max_res and not full_resolution:
+            scale = max_res / max(h_p, w_p)
+            target_w, target_h = int(w_p * scale), int(h_p * scale)
+            out_buf = ensure_image(cv2.resize(full_linear, (target_w, target_h), interpolation=cv2.INTER_AREA))
+        else:
+            out_buf = ensure_image(full_linear.copy())
+
+        dims = (h_p, w_p)
+        out_meta = dict(metadata)
+        out_meta["ir_preview"] = None
+        if cache_key is not None:
+            self._cache.put(cache_key, out_buf.copy(), dims, dict(out_meta))
+        return out_buf, dims, out_meta
+
     def load_splash_and_linear(
         self,
         file_path: str,

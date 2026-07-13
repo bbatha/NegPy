@@ -9,7 +9,7 @@ from PyQt6.QtGui import QIcon, QPixmap
 from PyQt6.QtWidgets import QCheckBox, QMessageBox
 
 from negpy.desktop.converters import ImageConverter
-from negpy.desktop.session import AppState, DesktopSessionManager, ToolMode, resolve_asset_rgbscan
+from negpy.desktop.session import AppState, DesktopSessionManager, ToolMode, resolve_asset_rgbscan, resolve_asset_pixelshift
 from negpy.desktop.workers.export import ExportTask, ExportWorker, find_export_conflicts
 from negpy.desktop.workers.render import (
     AssetDiscoveryTask,
@@ -54,6 +54,7 @@ from negpy.features.geometry.models import FINE_ROTATION_LIMIT
 from negpy.features.lab.models import LabConfig
 from negpy.features.local.models import LocalAdjustmentsConfig
 from negpy.features.process.models import ProcessMode, invalidate_local_bounds
+from negpy.features.pixelshift.logic import split_paths
 from negpy.features.retouch.logic import fallback_source_offset, select_source_offset
 from negpy.features.retouch.models import HEAL_SIZE_REF, RetouchConfig
 from negpy.features.toning.models import ToningConfig
@@ -90,6 +91,8 @@ class _DiscoveryRequest:
     replace_existing: bool
     reselect_path: Optional[str]
     rgb_scan: bool
+    pixel_shift: bool
+    restore_pixelshift: Optional[dict] = None
 
 
 def baseline_compare_config(config: WorkspaceConfig) -> WorkspaceConfig:
@@ -496,7 +499,8 @@ class AppController(QObject):
         active = self.session.repo.get_global_setting("session_active_path")
         self._pending_scanned_file = active if active in paths else paths[0]
         triplets = self.session.repo.get_global_setting("session_triplets", {}) or {}
-        self.request_asset_discovery(paths, auto_open=True, restore_triplets=triplets)
+        bursts = self.session.repo.get_global_setting("session_pixelshift", {}) or {}
+        self.request_asset_discovery(paths, auto_open=True, restore_triplets=triplets, restore_pixelshift=bursts)
 
     def request_asset_discovery(
         self,
@@ -505,6 +509,7 @@ class AppController(QObject):
         restore_triplets: Optional[dict] = None,
         replace_existing: bool = False,
         reselect_path: Optional[str] = None,
+        restore_pixelshift: Optional[dict] = None,
     ) -> None:
         """
         Starts asynchronous discovery of supported assets.
@@ -521,6 +526,8 @@ class AppController(QObject):
             replace_existing=replace_existing,
             reselect_path=reselect_path,
             rgb_scan=bool(self.session.repo.get_global_setting("rgbscan_mode", False)),
+            pixel_shift=bool(self.session.repo.get_global_setting("pixelshift_mode", False)),
+            restore_pixelshift=restore_pixelshift,
         )
         if self._discovery_running:
             self._pending_asset_discoveries.append(request)
@@ -545,6 +552,8 @@ class AppController(QObject):
             supported_extensions=tuple(SUPPORTED_RAW_EXTENSIONS),
             rgb_scan=request.rgb_scan,
             restore_triplets=request.restore_triplets,
+            pixel_shift=request.pixel_shift,
+            restore_pixelshift=request.restore_pixelshift,
         )
         self.asset_discovery_requested.emit(task)
 
@@ -556,6 +565,19 @@ class AppController(QObject):
         """Persist the RGB-scan toggle and re-discover already-loaded assets so the
         mode regroups/ungroups triplets in place (not only on the next folder load)."""
         self.session.repo.save_global_setting("rgbscan_mode", bool(enabled))
+        self._rediscover_loaded_assets()
+
+    def set_pixel_shift_mode(self, enabled: bool) -> None:
+        """Persist the pixel-shift toggle and re-discover already-loaded assets so
+        the mode regroups/ungroups bursts in place. Combined with RGB-scan mode,
+        discovery groups tricolor pixel-shift bursts instead of white ones."""
+        self.session.repo.save_global_setting("pixelshift_mode", bool(enabled))
+        self._rediscover_loaded_assets()
+
+    def _rediscover_loaded_assets(self) -> None:
+        """Re-run discovery over every loaded file, including all companion frames
+        (RGB-scan green/blue and pixel-shift bursts) — dropping any of them here
+        would silently lose those frames from the regrouped list."""
         files = self.session.state.uploaded_files
         if not files:
             return
@@ -565,6 +587,8 @@ class AppController(QObject):
             for k in ("green_path", "blue_path"):
                 if f.get(k):
                     paths.append(f[k])
+            for k in ("burst_paths", "green_paths", "blue_paths"):
+                paths.extend(f.get(k) or [])
         self.request_asset_discovery(paths, replace_existing=True, reselect_path=self.state.current_file_path)
 
     def _on_discovery_progress(self, current: int, total: int, name: str) -> None:
@@ -674,6 +698,8 @@ class AppController(QObject):
             self.state.is_dirty = True
 
         rgbscan = self.state.config.rgbscan
+        pixelshift = self.state.config.pixelshift
+        ps_burst = tuple(split_paths(pixelshift.burst_paths)) if pixelshift.active else ()
         self.preview_load_requested.emit(
             PreviewLoadTask(
                 file_path=file_path,
@@ -686,9 +712,13 @@ class AppController(QObject):
                     if pending_import is not None
                     else force_detect or (self.state.autodetect_enabled and self.state.current_file_is_new)
                 ),
-                green_path=rgbscan.green_path if rgbscan.enabled else "",
-                blue_path=rgbscan.blue_path if rgbscan.enabled else "",
+                green_path=rgbscan.green_path if rgbscan.enabled and not ps_burst else "",
+                blue_path=rgbscan.blue_path if rgbscan.enabled and not ps_burst else "",
                 align=rgbscan.align,
+                pixelshift_burst=ps_burst,
+                pixelshift_mode=pixelshift.mode,
+                pixelshift_green=tuple(split_paths(pixelshift.green_paths)) if ps_burst else (),
+                pixelshift_blue=tuple(split_paths(pixelshift.blue_paths)) if ps_burst else (),
             )
         )
 
@@ -1816,10 +1846,11 @@ class AppController(QObject):
 
     def _batch_params_for(self, f: dict) -> WorkspaceConfig:
         """Resolve a visible frame's export params: its saved DB config (else the current
-        config), with its own RGB-scan green/blue re-injected from the asset dict — the
-        same authoritative source individual export gets via select_file."""
+        config), with its own RGB-scan green/blue and pixel-shift burst re-injected from
+        the asset dict — the same authoritative source individual export gets via
+        select_file."""
         params = self.session.repo.load_file_settings(f["hash"]) or self.state.config
-        return resolve_asset_rgbscan(params, f)
+        return resolve_asset_pixelshift(resolve_asset_rgbscan(params, f), f)
 
     def _tasks_for_file(
         self,

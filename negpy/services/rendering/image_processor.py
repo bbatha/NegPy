@@ -23,6 +23,12 @@ from negpy.features.exposure.models import RenderIntent
 from negpy.features.flatfield.logic import apply_flatfield, flatfield_token
 from negpy.features.retouch.logic import compute_dust_stats, detect_ir_regions, detect_luma_regions
 from negpy.features.rgbscan.logic import merge_rgb_triplet, rgbscan_token
+from negpy.features.pixelshift.logic import (
+    combine_white_stack,
+    combine_tricolor_stack,
+    pixelshift_token,
+    split_paths,
+)
 from negpy.domain.interfaces import PipelineContext
 from negpy.services.rendering.engine import DarkroomEngine
 from negpy.services.rendering.gpu_engine import GPUEngine
@@ -209,7 +215,13 @@ class ImageProcessor:
         # file at full resolution with unchanged settings, so without this the engine
         # cache reports "nothing changed" and returns the stale low-res render instead
         # of re-rendering the new full-res buffer.
-        base_hash = source_hash + flatfield_token(settings.flatfield) + rgbscan_token(settings.rgbscan) + linear_raw_token(settings.process)
+        base_hash = (
+            source_hash
+            + flatfield_token(settings.flatfield)
+            + rgbscan_token(settings.rgbscan)
+            + pixelshift_token(settings.pixelshift)
+            + linear_raw_token(settings.process)
+        )
         source_hash = base_hash + f"|res{w_cols}x{h_orig}"
 
         settings = self._augment_retouch(settings, img, ir_buffer, base_hash)
@@ -318,35 +330,69 @@ class ImageProcessor:
         """
         linear_raw = params.process.linear_raw
         rgbcfg = params.rgbscan
-        is_triplet = bool(rgbcfg.enabled and rgbcfg.green_path and rgbcfg.blue_path)
-        # Narrowband triplet channels don't survive half_size CFA binning.
-        fast_decode = fast_decode and not is_triplet
+        pscfg = params.pixelshift
+        ps_burst = split_paths(pscfg.burst_paths) if pscfg.active else []
+        is_pixelshift = bool(pscfg.active and ps_burst)
+        is_triplet = bool(rgbcfg.enabled and rgbcfg.green_path and rgbcfg.blue_path) and not is_pixelshift
+        # Narrowband triplet channels don't survive half_size CFA binning; a
+        # pixel-shift burst combine always runs at full resolution.
+        fast_decode = fast_decode and not is_triplet and not is_pixelshift
 
         try:
             mtime = os.path.getmtime(file_path)
         except OSError:
             mtime = 0.0
-        cache_key = (file_path, mtime, linear_raw, rgbscan_token(params.rgbscan), flatfield_token(params.flatfield), fast_decode)
+        cache_key = (
+            file_path,
+            mtime,
+            linear_raw,
+            rgbscan_token(params.rgbscan),
+            pixelshift_token(params.pixelshift),
+            flatfield_token(params.flatfield),
+            fast_decode,
+        )
         if cache_key == self._source_cache_key and self._source_cache_value is not None:
             return self._source_cache_value
 
-        rgb, metadata = self._decode_sensor_rgb(file_path, linear_raw, fast=fast_decode)
-        source_cs = str(metadata.get("color_space", ColorSpace.ADOBE_RGB.value))
-        ir_full = metadata.get("ir")
-
-        if is_triplet:
-            # Assemble one frame from the R/G/B exposures; the primary (red) file is
-            # already decoded above, so reuse it and decode only green/blue.
-            for label, path in (("green", rgbcfg.green_path), ("blue", rgbcfg.blue_path)):
+        ir_full = None
+        if is_pixelshift:
+            ctx_mgr, metadata = loader_factory.get_loader(file_path)
+            with ctx_mgr:
+                pass
+            source_cs = str(metadata.get("color_space", ColorSpace.ADOBE_RGB.value))
+            for path in ps_burst:
                 if not os.path.exists(path):
-                    raise FileNotFoundError(f"RGB-scan {label} exposure not found: {path}")
+                    raise FileNotFoundError(f"pixel-shift burst frame not found: {path}")
+            if pscfg.mode == "rgb":
+                green = split_paths(pscfg.green_paths)
+                blue = split_paths(pscfg.blue_paths)
+                if not green or not blue:
+                    raise FileNotFoundError("RGB pixel-shift burst is missing green/blue frames")
+                for label, paths in (("green", green), ("blue", blue)):
+                    for path in paths:
+                        if not os.path.exists(path):
+                            raise FileNotFoundError(f"pixel-shift {label} burst frame not found: {path}")
+                rgb, _ = combine_tricolor_stack([file_path] + ps_burst, green, blue)
+            else:
+                rgb, _ = combine_white_stack([file_path] + ps_burst)
+        else:
+            rgb, metadata = self._decode_sensor_rgb(file_path, linear_raw, fast=fast_decode)
+            source_cs = str(metadata.get("color_space", ColorSpace.ADOBE_RGB.value))
+            ir_full = metadata.get("ir")
 
-            def _decode(path: str) -> np.ndarray:
-                if path == file_path:
-                    return rgb
-                return self._decode_sensor_rgb(path, linear_raw)[0]
+            if is_triplet:
+                # Assemble one frame from the R/G/B exposures; the primary (red) file is
+                # already decoded above, so reuse it and decode only green/blue.
+                for label, path in (("green", rgbcfg.green_path), ("blue", rgbcfg.blue_path)):
+                    if not os.path.exists(path):
+                        raise FileNotFoundError(f"RGB-scan {label} exposure not found: {path}")
 
-            rgb = merge_rgb_triplet(_decode, file_path, rgbcfg.green_path, rgbcfg.blue_path, align=rgbcfg.align)
+                def _decode(path: str) -> np.ndarray:
+                    if path == file_path:
+                        return rgb
+                    return self._decode_sensor_rgb(path, linear_raw)[0]
+
+                rgb = merge_rgb_triplet(_decode, file_path, rgbcfg.green_path, rgbcfg.blue_path, align=rgbcfg.align)
 
         f32_buffer = uint16_to_float32(rgb)
 
@@ -389,7 +435,13 @@ class ImageProcessor:
                 target_cs = source_cs
             color_space = str(target_cs)
 
-            detect_key = source_hash + flatfield_token(params.flatfield) + rgbscan_token(params.rgbscan) + linear_raw_token(params.process)
+            detect_key = (
+                source_hash
+                + flatfield_token(params.flatfield)
+                + rgbscan_token(params.rgbscan)
+                + pixelshift_token(params.pixelshift)
+                + linear_raw_token(params.process)
+            )
             params = self._augment_retouch(params, f32_buffer, ir_full, detect_key)
 
             h_raw, w_raw = f32_buffer.shape[:2]
@@ -595,7 +647,13 @@ class ImageProcessor:
             h_raw, w_raw = f32_buffer.shape[:2]
             scale_factor = max(1.0, max(h_raw, w_raw) / float(target_long_px))
 
-            detect_key = source_hash + flatfield_token(params.flatfield) + rgbscan_token(params.rgbscan) + linear_raw_token(params.process)
+            detect_key = (
+                source_hash
+                + flatfield_token(params.flatfield)
+                + rgbscan_token(params.rgbscan)
+                + pixelshift_token(params.pixelshift)
+                + linear_raw_token(params.process)
+            )
             params = self._augment_retouch(params, f32_buffer, ir_full, detect_key)
 
             if self._is_flat(params):

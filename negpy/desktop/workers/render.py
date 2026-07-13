@@ -75,6 +75,8 @@ class AssetDiscoveryTask:
     supported_extensions: tuple[str, ...]
     rgb_scan: bool = False  # Group discovered files into R/G/B triplets (one asset per frame).
     restore_triplets: dict | None = None  # {red_path: [green, blue]} — rebuild known triplets (session restore).
+    pixel_shift: bool = False  # Group discovered files into pixel-shift bursts (one asset per burst).
+    restore_pixelshift: dict | None = None  # {path: {burst_paths, green_paths, blue_paths}} — session restore.
 
 
 @dataclass(frozen=True)
@@ -92,6 +94,10 @@ class PreviewLoadTask:
     green_path: str = ""  # RGB-scan triplet: green/blue exposures merged with file_path (red).
     blue_path: str = ""
     align: bool = True  # sub-pixel registration of the triplet
+    pixelshift_burst: tuple[str, ...] = ()  # pixel-shift: extra frames of the primary/red burst.
+    pixelshift_mode: str = "white"  # "white" | "rgb"
+    pixelshift_green: tuple[str, ...] = ()  # rgb mode: green burst frames.
+    pixelshift_blue: tuple[str, ...] = ()  # rgb mode: blue burst frames.
 
 
 class RenderWorker(QObject):
@@ -272,8 +278,18 @@ class AssetDiscoveryWorker(QObject):
             except Exception as e:
                 logger.error(f"Skipping invalid file {path}: {e}")
 
-        if task.restore_triplets:
-            valid_assets = self._attach_restored_triplets(valid_assets, task.restore_triplets)
+        if task.restore_pixelshift or task.restore_triplets:
+            # A session can hold both kinds of grouped asset (disjoint by path),
+            # so both restore maps must be applied — not either/or.
+            if task.restore_pixelshift:
+                valid_assets = self._attach_restored_pixelshift(valid_assets, task.restore_pixelshift)
+            if task.restore_triplets:
+                valid_assets = self._attach_restored_triplets(valid_assets, task.restore_triplets)
+        elif task.pixel_shift and valid_assets:
+            if task.rgb_scan:
+                valid_assets = self._group_pixelshift_tricolor(valid_assets)
+            else:
+                valid_assets = self._group_pixelshift_white(valid_assets)
         elif task.rgb_scan and valid_assets:
             valid_assets = self._group_rgb_triplets(valid_assets)
 
@@ -325,6 +341,82 @@ class AssetDiscoveryWorker(QObject):
         result.extend(by_path[p] for p in ordered if p not in grouped)
         return result
 
+    def _attach_restored_pixelshift(self, assets: list, bursts: dict) -> list:
+        """Re-attach a saved pixel-shift burst's extra frames to its restored primary
+        asset (no reclassification/re-chunking)."""
+        import os
+
+        out = []
+        for a in assets:
+            info = bursts.get(a["path"])
+            burst = info.get("burst_paths") if info else None
+            if info and burst and all(os.path.exists(p) for p in burst):
+                green = info.get("green_paths") or []
+                blue = info.get("blue_paths") or []
+                base = os.path.splitext(a["name"])[0]
+                tag = "RGB Pixel Shift" if green and blue else "Pixel Shift"
+                out.append({**a, "name": f"{base} ({tag})", "burst_paths": burst, "green_paths": green, "blue_paths": blue})
+            else:
+                out.append(a)
+        return out
+
+    def _group_pixelshift_white(self, assets: list) -> list:
+        """Chunk consecutive files (filename order) into fixed-size pixel-shift
+        bursts; frame 0 of each chunk is the primary asset, the rest ride along."""
+        import os
+
+        from negpy.features.pixelshift.logic import group_bursts
+        from negpy.features.pixelshift.models import PIXELSHIFT_BURST_SIZE
+
+        by_path = {a["path"]: a for a in assets}
+        ordered = sorted(by_path, key=lambda p: os.path.basename(p).lower())
+
+        result = []
+        grouped: set = set()
+        for burst in group_bursts(ordered, PIXELSHIFT_BURST_SIZE):
+            primary = by_path[burst[0]]
+            base = os.path.splitext(primary["name"])[0]
+            result.append({**primary, "name": f"{base} (Pixel Shift)", "burst_paths": burst[1:]})
+            grouped.update(burst)
+
+        result.extend(by_path[p] for p in ordered if p not in grouped)
+        return result
+
+    def _group_pixelshift_tricolor(self, assets: list) -> list:
+        """Classify each file's dominant channel, then group three consecutive
+        same-channel bursts (R, G, B LED bursts) into one tricolor pixel-shift
+        asset (frame 0 of the red burst is the primary asset)."""
+        import os
+
+        from negpy.features.pixelshift.logic import group_channel_bursts
+        from negpy.features.pixelshift.models import PIXELSHIFT_BURST_SIZE
+        from negpy.features.rgbscan.logic import classify_channel, probe_channel_means
+
+        by_path = {a["path"]: a for a in assets}
+        ordered = sorted(by_path, key=lambda p: os.path.basename(p).lower())
+
+        items = []
+        for i, p in enumerate(ordered):
+            self.progress.emit(i + 1, len(ordered), f"Pixel Shift {os.path.basename(p)}")
+            try:
+                items.append((p, classify_channel(probe_channel_means(p))))
+            except Exception as e:
+                logger.error(f"Pixel-shift classification failed for {p}: {e}")
+
+        result = []
+        grouped: set = set()
+        for burst_set in group_channel_bursts(items, PIXELSHIFT_BURST_SIZE):
+            red, green, blue = burst_set["red"], burst_set["green"], burst_set["blue"]
+            primary = by_path[red[0]]
+            base = os.path.splitext(primary["name"])[0]
+            result.append(
+                {**primary, "name": f"{base} (RGB Pixel Shift)", "burst_paths": red[1:], "green_paths": green, "blue_paths": blue}
+            )
+            grouped.update(red + green + blue)
+
+        result.extend(by_path[p] for p in ordered if p not in grouped)
+        return result
+
 
 class PreviewLoadWorker(QObject):
     """
@@ -357,6 +449,30 @@ class PreviewLoadWorker(QObject):
             return
         t0 = time.perf_counter()
         try:
+            if task.pixelshift_burst:
+                # Pixel-shift burst: combine the real CFA samples of every frame into
+                # one full-res buffer (see negpy.features.pixelshift). No splash — a
+                # single-frame embedded JPEG would flash the wrong (uncombined) image.
+                raw, dims, metadata = self._preview_service.load_pixelshift_preview(
+                    task.file_path,
+                    task.pixelshift_burst,
+                    task.pixelshift_mode,
+                    green_paths=task.pixelshift_green,
+                    blue_paths=task.pixelshift_blue,
+                    color_space=task.workspace_color_space,
+                    full_resolution=task.full_resolution,
+                    file_hash=task.file_hash,
+                )
+                source_cs = metadata.get("color_space", "")
+                ir_preview = metadata.get("ir_preview")
+                detected_mode = self._detect_mode(task, raw) if task.detect_mode else ""
+                logger.info(
+                    "load-timing preview_worker_total %.0fms (pixel-shift combine->buffer) %s",
+                    (time.perf_counter() - t0) * 1000,
+                    task.file_path,
+                )
+                self.finished.emit(task.file_path, raw, dims, source_cs, ir_preview, detected_mode)
+                return
             if task.green_path and task.blue_path:
                 # RGB-scan triplet: assemble the frame from the three exposures.
                 # No splash — the red embedded JPEG would flash a red-cast preview.

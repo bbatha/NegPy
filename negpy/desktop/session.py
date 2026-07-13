@@ -10,6 +10,8 @@ from PyQt6.QtCore import QAbstractListModel, QModelIndex, QObject, Qt, pyqtSigna
 from negpy.desktop.view.canvas.crop_guides import CropGuide
 from negpy.domain.models import ExportPreset, WorkspaceConfig
 from negpy.features.rgbscan.models import RgbScanConfig
+from negpy.features.pixelshift.models import PixelShiftConfig
+from negpy.features.pixelshift.logic import join_paths
 from negpy.infrastructure.storage.repository import StorageRepository
 from negpy.kernel.system.config import APP_CONFIG
 from negpy.services.assets.sidecar import load_or_promote
@@ -365,6 +367,33 @@ def resolve_asset_rgbscan(params: WorkspaceConfig, asset: dict) -> WorkspaceConf
         align = bool(asset.get("align", params.rgbscan.align))
         return replace(params, rgbscan=RgbScanConfig(enabled=True, green_path=green, blue_path=blue, align=align))
     return replace(params, rgbscan=RgbScanConfig())
+
+
+def pixelshift_config_from_asset(asset: dict) -> PixelShiftConfig:
+    """Build a PixelShiftConfig from an asset dict's burst_paths (and, for a
+    tricolor burst, green_paths/blue_paths) -- the companion frames that ride
+    along with the asset the same way RGB-scan's green/blue paths do."""
+    burst = asset.get("burst_paths")
+    if not burst:
+        return PixelShiftConfig()
+    green = asset.get("green_paths")
+    blue = asset.get("blue_paths")
+    mode = "rgb" if green and blue else "white"
+    return PixelShiftConfig(
+        active=True,
+        mode=mode,
+        burst_paths=join_paths(burst),
+        green_paths=join_paths(green or []),
+        blue_paths=join_paths(blue or []),
+    )
+
+
+def resolve_asset_pixelshift(params: WorkspaceConfig, asset: dict) -> WorkspaceConfig:
+    """Overlay a frame's own pixel-shift burst paths (from the asset dict) onto its
+    export params -- the authoritative source select_file uses, mirroring
+    resolve_asset_rgbscan. A non-burst frame gets pixelshift reset so a batch frame
+    never inherits the currently-open frame's leaked/stale burst config."""
+    return replace(params, pixelshift=pixelshift_config_from_asset(asset))
 
 
 class DesktopSessionManager(QObject):
@@ -736,6 +765,10 @@ class DesktopSessionManager(QObject):
                     self.state.config, rgbscan=RgbScanConfig(enabled=True, green_path=green, blue_path=blue, align=align)
                 )
 
+            # Pixel-shift burst: the extra frames travel with the asset entry.
+            if file_info.get("burst_paths"):
+                self.state.config = replace(self.state.config, pixelshift=pixelshift_config_from_asset(file_info))
+
             # Mask hide-state is keyed by index into this file's masks; the swap invalidates it.
             self.state.local_hidden_masks = set()
 
@@ -960,6 +993,18 @@ class DesktopSessionManager(QObject):
             if f.get("green_path") and f.get("blue_path")
         }
         self.repo.save_global_setting("session_triplets", triplets)
+        # Pixel-shift bursts keep their extra frames here so restore can rebuild the
+        # combined asset without re-classifying/re-chunking the folder.
+        bursts = {
+            f["path"]: {
+                "burst_paths": f["burst_paths"],
+                "green_paths": f.get("green_paths", []),
+                "blue_paths": f.get("blue_paths", []),
+            }
+            for f in self.state.uploaded_files
+            if f.get("burst_paths")
+        }
+        self.repo.save_global_setting("session_pixelshift", bursts)
 
     def add_files(self, file_paths: List[str], validated_info: Optional[List[Dict]] = None) -> None:
         """
